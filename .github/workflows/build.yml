@@ -9,6 +9,694 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Dosyalari olustur
+        run: |
+          rm -rf src build.gradle gradle.properties settings.gradle
+          mkdir -p src/main/java/dev/mclient/mixin src/main/resources/assets/mclient/lang
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'mclient'
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+          fabric_version=0.119.2+1.21.4
+          mod_version=1.0.0
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+          }
+          version = project.mod_version
+          group = 'dev.mclient'
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+          }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "mclient",
+            "version": "${version}",
+            "name": "MClient",
+            "description": "Basit client",
+            "license": "CC0-1.0",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["dev.mclient.MClient"]
+            },
+            "mixins": ["mclient.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+          cat > src/main/resources/mclient.mixins.json <<'EOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "dev.mclient.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["XrayMixin"],
+            "injectors": { "defaultRequire": 0 }
+          }
+          EOF
+          cat > src/main/resources/assets/mclient/lang/en_us.json <<'EOF'
+          {
+            "key.mclient.gui": "MClient menu",
+            "category.mclient": "MClient"
+          }
+          EOF
+          cat > src/main/java/dev/mclient/Setting.java <<'EOF'
+          package dev.mclient;
+
+          public class Setting {
+              public final String name;
+              public final boolean isBool;
+              public double value, min, max, step;
+              public boolean on;
+
+              private Setting(String name, boolean isBool) {
+                  this.name = name;
+                  this.isBool = isBool;
+              }
+
+              public static Setting num(String name, double def, double min, double max, double step) {
+                  Setting s = new Setting(name, false);
+                  s.value = def;
+                  s.min = min;
+                  s.max = max;
+                  s.step = step;
+                  return s;
+              }
+
+              public static Setting bool(String name, boolean def) {
+                  Setting s = new Setting(name, true);
+                  s.on = def;
+                  return s;
+              }
+
+              public void adjust(int dir) {
+                  if (isBool) {
+                      on = !on;
+                      return;
+                  }
+                  value += step * dir;
+                  value = Math.max(min, Math.min(max, value));
+                  value = Math.round(value * 100.0) / 100.0;
+              }
+
+              public String valueText() {
+                  if (isBool) return on ? "ON" : "OFF";
+                  return String.format(java.util.Locale.ROOT, step >= 1 ? "%.0f" : "%.1f", value);
+              }
+          }
+          EOF
+          cat > src/main/java/dev/mclient/Hack.java <<'EOF'
+          package dev.mclient;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public abstract class Hack {
+              public final String name;
+              public final String category;
+              public boolean enabled;
+              public boolean expanded;
+              public final List<Setting> settings = new ArrayList<>();
+
+              protected Hack(String name, String category) {
+                  this.name = name;
+                  this.category = category;
+              }
+
+              protected Setting add(Setting s) {
+                  settings.add(s);
+                  return s;
+              }
+
+              public void toggle() {
+                  enabled = !enabled;
+                  if (enabled) onEnable();
+                  else onDisable();
+                  MClient.say(name + ": " + (enabled ? "ON" : "OFF"));
+              }
+
+              public void onEnable() {}
+
+              public void onDisable() {}
+
+              public void tick(MinecraftClient mc, ClientPlayerEntity p) {}
+          }
+          EOF
+          cat > src/main/java/dev/mclient/Modules.java <<'EOF'
+          package dev.mclient;
+
+          import net.minecraft.block.Block;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.decoration.ArmorStandEntity;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.effect.StatusEffects;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.util.Hand;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          public class Modules {
+              public static final List<Hack> ALL = new ArrayList<>();
+
+              public static final Fly FLY = reg(new Fly());
+              public static final Bright BRIGHT = reg(new Bright());
+              public static final Sprint SPRINT = reg(new Sprint());
+              public static final Xray XRAY = reg(new Xray());
+              public static final Esp ESP = reg(new Esp());
+              public static final KillAura KILLAURA = reg(new KillAura());
+
+              private static <T extends Hack> T reg(T h) {
+                  ALL.add(h);
+                  return h;
+              }
+
+              public static Hack find(String name) {
+                  for (Hack h : ALL) {
+                      if (h.name.equalsIgnoreCase(name)) return h;
+                  }
+                  return null;
+              }
+
+              // ---------------- Fly ----------------
+              public static class Fly extends Hack {
+                  public final Setting speed = add(Setting.num("Yatay hiz", 1.0, 0.1, 5.0, 0.1));
+                  public final Setting vSpeed = add(Setting.num("Dikey hiz", 1.0, 0.1, 5.0, 0.1));
+
+                  Fly() {
+                      super("Fly", "Movement");
+                  }
+
+                  @Override
+                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+                      double sp = speed.value;
+                      double yaw = Math.toRadians(p.getYaw());
+                      double fwd = (mc.options.forwardKey.isPressed() ? 1 : 0) - (mc.options.backKey.isPressed() ? 1 : 0);
+                      double side = (mc.options.leftKey.isPressed() ? 1 : 0) - (mc.options.rightKey.isPressed() ? 1 : 0);
+                      double x = 0, z = 0;
+                      if (fwd != 0 || side != 0) {
+                          double len = Math.sqrt(fwd * fwd + side * side);
+                          fwd /= len;
+                          side /= len;
+                          x = (-Math.sin(yaw) * fwd + Math.cos(yaw) * side) * sp;
+                          z = (Math.cos(yaw) * fwd + Math.sin(yaw) * side) * sp;
+                      }
+                      double y = 0;
+                      if (mc.options.jumpKey.isPressed()) y = vSpeed.value;
+                      else if (mc.options.sneakKey.isPressed()) y = -vSpeed.value;
+                      else if (p.age % 40 == 0) y = -0.04;
+                      p.setVelocity(x, y, z);
+                  }
+              }
+
+              // ---------------- Bright ----------------
+              public static class Bright extends Hack {
+                  Bright() {
+                      super("Fullbright", "Render");
+                  }
+
+                  @Override
+                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+                      StatusEffectInstance cur = p.getStatusEffect(StatusEffects.NIGHT_VISION);
+                      if (cur == null || cur.getDuration() < 300) {
+                          p.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 600, 0, false, false, false));
+                      }
+                  }
+
+                  @Override
+                  public void onDisable() {
+                      ClientPlayerEntity p = MinecraftClient.getInstance().player;
+                      if (p != null) p.removeStatusEffect(StatusEffects.NIGHT_VISION);
+                  }
+              }
+
+              // ---------------- Sprint ----------------
+              public static class Sprint extends Hack {
+                  Sprint() {
+                      super("Sprint", "Movement");
+                  }
+
+                  @Override
+                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+                      if (mc.options.forwardKey.isPressed() && !p.horizontalCollision && !p.isSneaking()) {
+                          p.setSprinting(true);
+                      }
+                  }
+              }
+
+              // ---------------- Xray ----------------
+              public static class Xray extends Hack {
+                  private static final Map<Block, Boolean> CACHE = new HashMap<>();
+
+                  Xray() {
+                      super("Xray", "Render");
+                  }
+
+                  public static boolean isOre(Block b) {
+                      return CACHE.computeIfAbsent(b, k -> {
+                          String id = Registries.BLOCK.getId(k).getPath();
+                          return id.endsWith("_ore")
+                                  || id.equals("ancient_debris")
+                                  || id.equals("spawner")
+                                  || id.equals("chest")
+                                  || id.equals("trapped_chest")
+                                  || id.equals("ender_chest")
+                                  || id.equals("obsidian")
+                                  || id.equals("nether_portal")
+                                  || id.equals("end_portal_frame");
+                      });
+                  }
+
+                  private void reload() {
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      if (mc.worldRenderer != null) mc.worldRenderer.reload();
+                  }
+
+                  @Override
+                  public void onEnable() {
+                      reload();
+                  }
+
+                  @Override
+                  public void onDisable() {
+                      reload();
+                  }
+              }
+
+              // ---------------- ESP ----------------
+              public static class Esp extends Hack {
+                  public final Setting playersOnly = add(Setting.bool("Sadece oyuncu", true));
+
+                  Esp() {
+                      super("ESP", "Render");
+                  }
+
+                  @Override
+                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+                      for (Entity e : mc.world.getEntities()) {
+                          if (!(e instanceof LivingEntity) || e == p || e instanceof ArmorStandEntity) continue;
+                          boolean show = !playersOnly.on || e instanceof PlayerEntity;
+                          e.setGlowing(show);
+                      }
+                  }
+
+                  @Override
+                  public void onDisable() {
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      if (mc.world == null) return;
+                      for (Entity e : mc.world.getEntities()) {
+                          if (e instanceof LivingEntity && e != mc.player) e.setGlowing(false);
+                      }
+                  }
+              }
+
+              // ---------------- KillAura ----------------
+              public static class KillAura extends Hack {
+                  public final Setting range = add(Setting.num("Menzil", 4.2, 1.0, 6.0, 0.1));
+                  public final Setting cps = add(Setting.num("CPS", 10, 1, 20, 1));
+                  public final Setting useCooldown = add(Setting.bool("Vanilla cooldown", true));
+                  private int timer;
+                  public final Setting playersOnly = add(Setting.bool("Sadece oyuncu", true));
+
+                  KillAura() {
+                      super("KillAura", "Combat");
+                  }
+
+                  @Override
+                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+                      if (mc.interactionManager == null) return;
+                      if (timer > 0) timer--;
+                      LivingEntity best = null;
+                      double bestDist = 1e9;
+                      for (Entity e : mc.world.getEntities()) {
+                          if (!(e instanceof LivingEntity) || e == p || e instanceof ArmorStandEntity) continue;
+                          LivingEntity le = (LivingEntity) e;
+                          if (!le.isAlive() || le.isSpectator()) continue;
+                          if (playersOnly.on && !(e instanceof PlayerEntity)) continue;
+                          double d = p.distanceTo(e);
+                          if (d <= range.value && d < bestDist) {
+                              bestDist = d;
+                              best = le;
+                          }
+                      }
+                      if (best != null) {
+                          boolean ready = useCooldown.on ? p.getAttackCooldownProgress(0.5f) >= 1.0f : timer <= 0;
+                          if (ready) {
+                              mc.interactionManager.attackEntity(p, best);
+                              p.swingHand(Hand.MAIN_HAND);
+                              timer = Math.max(1, (int) Math.round(20.0 / cps.value));
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/dev/mclient/ModMenu.java <<'EOF'
+          package dev.mclient;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.text.Text;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class ModMenu extends Screen {
+              private static final int PW = 130;
+              private static final int HH = 20;
+              private static final int RH = 18;
+              private static final int GREEN = 0xFF55FF55;
+              private static final int PINK = 0xFFFF7777;
+              private static final int WHITE = 0xFFFFFFFF;
+              private static final int GRAY = 0xFFAAAAAA;
+
+              private static class Panel {
+                  final String name;
+                  int x, y;
+                  boolean open = true;
+
+                  Panel(String name, int x, int y) {
+                      this.name = name;
+                      this.x = x;
+                      this.y = y;
+                  }
+              }
+
+              private static class Row {
+                  final int type; // 0 baslik, 1 modul, 2 ayar
+                  final int x, y, w, h;
+                  final Panel panel;
+                  final Hack hack;
+                  final Setting setting;
+
+                  Row(int type, int x, int y, int w, int h, Panel panel, Hack hack, Setting setting) {
+                      this.type = type;
+                      this.x = x;
+                      this.y = y;
+                      this.w = w;
+                      this.h = h;
+                      this.panel = panel;
+                      this.hack = hack;
+                      this.setting = setting;
+                  }
+
+                  boolean contains(double mx, double my) {
+                      return mx >= x && mx < x + w && my >= y && my < y + h;
+                  }
+              }
+
+              private static final List<Panel> PANELS = new ArrayList<>();
+              private final List<Row> rows = new ArrayList<>();
+              private Panel dragPanel;
+              private int dragOffX, dragOffY;
+              private Row sliderRow;
+
+              public ModMenu() {
+                  super(Text.literal("MClient"));
+                  if (PANELS.isEmpty()) {
+                      String[] names = {"Combat", "Movement", "Render"};
+                      for (int i = 0; i < names.length; i++) {
+                          PANELS.add(new Panel(names[i], 8 + i * (PW + 8), 24));
+                      }
+                  }
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mx, int my, float delta) {
+                  ctx.fill(0, 0, width, height, 0x88000000);
+                  rows.clear();
+
+                  for (Panel p : PANELS) {
+                      int x = p.x;
+                      int y = p.y;
+
+                      rows.add(new Row(0, x, y, PW, HH, p, null, null));
+                      ctx.fill(x, y, x + PW, y + HH, 0xEE15151F);
+                      ctx.fill(x, y + HH - 1, x + PW, y + HH, 0xFF3B82F6);
+                      ctx.drawTextWithShadow(textRenderer, p.name, x + 6, y + (HH - 8) / 2, WHITE);
+                      String sym = p.open ? "-" : "+";
+                      ctx.drawTextWithShadow(textRenderer, sym, x + PW - 12, y + (HH - 8) / 2, GRAY);
+                      y += HH;
+
+                      if (!p.open) continue;
+
+                      for (Hack h : Modules.ALL) {
+                          if (!h.category.equals(p.name)) continue;
+
+                          rows.add(new Row(1, x, y, PW, RH, p, h, null));
+                          ctx.fill(x, y, x + PW, y + RH, h.enabled ? 0xDD1B5E20 : 0xDD262626);
+                          ctx.drawTextWithShadow(textRenderer, h.name, x + 6, y + (RH - 8) / 2, h.enabled ? GREEN : PINK);
+                          if (!h.settings.isEmpty()) {
+                              ctx.drawTextWithShadow(textRenderer, h.expanded ? "v" : ">", x + PW - 12, y + (RH - 8) / 2, GRAY);
+                          }
+                          y += RH;
+
+                          if (h.expanded) {
+                              for (Setting s : h.settings) {
+                                  rows.add(new Row(2, x, y, PW, RH, p, h, s));
+                                  ctx.fill(x, y, x + PW, y + RH, 0xDD111118);
+                                  if (s.isBool) {
+                                      if (s.on) ctx.fill(x, y, x + PW, y + RH, 0xAA166534);
+                                  } else {
+                                      double frac = (s.value - s.min) / (s.max - s.min);
+                                      frac = Math.max(0, Math.min(1, frac));
+                                      ctx.fill(x, y, x + (int) (PW * frac), y + RH, 0xAA2563EB);
+                                  }
+                                  String label = s.name + ": " + s.valueText();
+                                  ctx.drawTextWithShadow(textRenderer, label, x + 8, y + (RH - 8) / 2, WHITE);
+                                  y += RH;
+                              }
+                          }
+                      }
+                  }
+
+                  ctx.drawCenteredTextWithShadow(textRenderer,
+                          "Basligi surukle: tasi | Modul'e dokun: ac/kapa | > : ayarlar | Cubugu surukle: deger",
+                          width / 2, height - 12, GRAY);
+              }
+
+              private void setSlider(Row r, double mx) {
+                  Setting s = r.setting;
+                  double frac = Math.max(0, Math.min(1, (mx - r.x) / r.w));
+                  double v = s.min + frac * (s.max - s.min);
+                  if (s.step > 0) v = Math.round(v / s.step) * s.step;
+                  v = Math.max(s.min, Math.min(s.max, v));
+                  s.value = Math.round(v * 100.0) / 100.0;
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  for (int i = rows.size() - 1; i >= 0; i--) {
+                      Row r = rows.get(i);
+                      if (!r.contains(mx, my)) continue;
+
+                      PANELS.remove(r.panel);
+                      PANELS.add(r.panel);
+
+                      if (r.type == 0) {
+                          if (button == 1 || mx > r.x + r.w - 18) {
+                              r.panel.open = !r.panel.open;
+                          } else if (button == 0) {
+                              dragPanel = r.panel;
+                              dragOffX = (int) mx - r.panel.x;
+                              dragOffY = (int) my - r.panel.y;
+                          }
+                      } else if (r.type == 1) {
+                          boolean arrow = mx > r.x + r.w - 18 || button == 1;
+                          if (arrow) {
+                              if (!r.hack.settings.isEmpty()) r.hack.expanded = !r.hack.expanded;
+                          } else if (button == 0) {
+                              r.hack.toggle();
+                          }
+                      } else {
+                          if (r.setting.isBool) {
+                              if (button == 0) r.setting.adjust(1);
+                          } else if (button == 0) {
+                              sliderRow = r;
+                              setSlider(r, mx);
+                          }
+                      }
+                      return true;
+                  }
+                  return super.mouseClicked(mx, my, button);
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
+                  if (dragPanel != null) {
+                      dragPanel.x = Math.max(0, Math.min(width - PW, (int) mx - dragOffX));
+                      dragPanel.y = Math.max(0, Math.min(height - HH, (int) my - dragOffY));
+                      return true;
+                  }
+                  if (sliderRow != null) {
+                      setSlider(sliderRow, mx);
+                      return true;
+                  }
+                  return super.mouseDragged(mx, my, button, dx, dy);
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int button) {
+                  dragPanel = null;
+                  sliderRow = null;
+                  return super.mouseReleased(mx, my, button);
+              }
+
+              @Override
+              public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+                  if (keyCode == 344) {
+                      close();
+                      return true;
+                  }
+                  return super.keyPressed(keyCode, scanCode, modifiers);
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+          }
+          EOF
+          cat > src/main/java/dev/mclient/MClient.java <<'EOF'
+          package dev.mclient;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.text.Text;
+
+          public class MClient implements ClientModInitializer {
+              static KeyBinding guiKey;
+              static boolean openGui;
+
+              @Override
+              public void onInitializeClient() {
+                  // 344 = Sag Shift
+                  guiKey = KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding("key.mclient.gui", InputUtil.Type.KEYSYM, 344, "category.mclient"));
+
+                  // Sohbete .gui, .fly, .xray ... yazinca calisir, sunucuya gitmez
+                  ClientSendMessageEvents.ALLOW_CHAT.register(msg -> {
+                      if (!msg.startsWith(".")) return true;
+                      String cmd = msg.substring(1).trim();
+                      if (cmd.equalsIgnoreCase("gui")) {
+                          openGui = true;
+                          return false;
+                      }
+                      Hack h = Modules.find(cmd);
+                      if (h != null) {
+                          h.toggle();
+                      } else {
+                          StringBuilder sb = new StringBuilder("Komutlar: .gui");
+                          for (Hack x : Modules.ALL) sb.append(" .").append(x.name.toLowerCase());
+                          say(sb.toString());
+                      }
+                      return false;
+                  });
+
+                  ClientTickEvents.END_CLIENT_TICK.register(MClient::tick);
+              }
+
+              public static void say(String s) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.inGameHud != null) {
+                      mc.inGameHud.getChatHud().addMessage(Text.literal("[MClient] " + s));
+                  }
+              }
+
+              static void tick(MinecraftClient mc) {
+                  while (guiKey.wasPressed()) {
+                      if (mc.currentScreen == null) openGui = true;
+                  }
+                  if (openGui && mc.currentScreen == null && mc.player != null) {
+                      openGui = false;
+                      mc.setScreen(new ModMenu());
+                  }
+
+                  if (mc.player == null || mc.world == null) return;
+                  for (Hack h : Modules.ALL) {
+                      if (h.enabled) h.tick(mc, mc.player);
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/dev/mclient/mixin/XrayMixin.java <<'EOF'
+          package dev.mclient.mixin;
+
+          import dev.mclient.Modules;
+          import net.minecraft.block.Block;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Direction;
+          import net.minecraft.world.BlockView;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Block.class)
+          public class XrayMixin {
+
+              @Inject(method = "shouldDrawSide(Lnet/minecraft/block/BlockState;Lnet/minecraft/world/BlockView;Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/util/math/Direction;Lnet/minecraft/util/math/BlockPos;)Z",
+                      at = @At("HEAD"), cancellable = true, require = 0)
+              private static void mclient$xray5(BlockState state, BlockView world, BlockPos pos, Direction side, BlockPos otherPos, CallbackInfoReturnable<Boolean> cir) {
+                  if (Modules.XRAY.enabled) cir.setReturnValue(Modules.Xray.isOre(state.getBlock()));
+              }
+
+              @Inject(method = "shouldDrawSide(Lnet/minecraft/block/BlockState;Lnet/minecraft/block/BlockState;Lnet/minecraft/util/math/Direction;)Z",
+                      at = @At("HEAD"), cancellable = true, require = 0)
+              private static void mclient$xray3(BlockState state, BlockState other, Direction side, CallbackInfoReturnable<Boolean> cir) {
+                  if (Modules.XRAY.enabled) cir.setReturnValue(Modules.Xray.isOre(state.getBlock()));
+              }
+          }
+          EOF
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.12
