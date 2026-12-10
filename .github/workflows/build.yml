@@ -12,7 +12,8 @@ jobs:
       - name: Dosyalari olustur
         run: |
           rm -rf src build.gradle gradle.properties settings.gradle
-          mkdir -p src/main/java/dev/mclient src/main/resources
+          mkdir -p src/main/java/dev/mclient/mixin src/main/resources
+          
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -23,6 +24,7 @@ jobs:
           }
           rootProject.name = 'mclient'
           EOF
+          
           cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2G
           minecraft_version=1.21.4
@@ -31,6 +33,7 @@ jobs:
           fabric_version=0.119.2+1.21.4
           mod_version=1.0.0
           EOF
+          
           cat > build.gradle <<'EOF'
           plugins {
               id 'fabric-loom' version '1.9-SNAPSHOT'
@@ -57,6 +60,7 @@ jobs:
               targetCompatibility = JavaVersion.VERSION_21
           }
           EOF
+          
           cat > src/main/resources/fabric.mod.json <<'EOF'
           {
             "schemaVersion": 1,
@@ -69,6 +73,9 @@ jobs:
             "entrypoints": {
               "client": ["dev.mclient.MClient"]
             },
+            "mixins": [
+              "mclient.mixins.json"
+            ],
             "depends": {
               "fabricloader": ">=0.16.0",
               "minecraft": "~1.21.4",
@@ -77,31 +84,134 @@ jobs:
             }
           }
           EOF
+          
+          cat > src/main/resources/mclient.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "dev.mclient.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "XrayMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
+          }
+          EOF
+          
+          cat > src/main/java/dev/mclient/mixin/XrayMixin.java <<'EOF'
+          package dev.mclient.mixin;
+
+          import dev.mclient.MClient;
+          import net.minecraft.block.AbstractBlock;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(AbstractBlock.AbstractBlockState.class)
+          public class XrayMixin {
+              @Inject(method = "isOpaque", at = @At("HEAD"), cancellable = true)
+              public void onIsOpaque(CallbackInfoReturnable<Boolean> cir) {
+                  if (MClient.xray) {
+                      BlockState state = (BlockState) (Object) this;
+                      if (!state.isOf(Blocks.DIAMOND_ORE) && !state.isOf(Blocks.IRON_ORE) && 
+                          !state.isOf(Blocks.GOLD_ORE) && !state.isOf(Blocks.ANCIENT_DEBRIS) && 
+                          !state.isOf(Blocks.EMERALD_ORE) && !state.isOf(Blocks.COAL_ORE) && 
+                          !state.isOf(Blocks.REDSTONE_ORE) && !state.isOf(Blocks.LAPIS_ORE) &&
+                          !state.isOf(Blocks.CHEST) && !state.isOf(Blocks.ENDER_CHEST)) {
+                          cir.setReturnValue(false);
+                      }
+                  }
+              }
+          }
+          EOF
+          
+          cat > src/main/java/dev/mclient/MenuScreen.java <<'EOF'
+          package dev.mclient;
+
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+
+          public class MenuScreen extends Screen {
+              public MenuScreen() {
+                  super(Text.literal("MClient - Gelişmiş Menü"));
+              }
+
+              @Override
+              protected void init() {
+                  int centerX = this.width / 2 - 50;
+                  int startY = this.height / 2 - 40;
+
+                  this.addDrawableChild(ButtonWidget.builder(Text.literal("Fly: " + (MClient.fly ? "AÇIK" : "KAPALI")), button -> {
+                      MClient.fly = !MClient.fly;
+                      button.setMessage(Text.literal("Fly: " + (MClient.fly ? "AÇIK" : "KAPALI")));
+                  }).dimensions(centerX, startY, 100, 20).build());
+
+                  this.addDrawableChild(ButtonWidget.builder(Text.literal("KillAura: " + (MClient.killaura ? "AÇIK" : "KAPALI")), button -> {
+                      MClient.killaura = !MClient.killaura;
+                      button.setMessage(Text.literal("KillAura: " + (MClient.killaura ? "AÇIK" : "KAPALI")));
+                  }).dimensions(centerX, startY + 25, 100, 20).build());
+
+                  this.addDrawableChild(ButtonWidget.builder(Text.literal("Xray: " + (MClient.xray ? "AÇIK" : "KAPALI")), button -> {
+                      MClient.xray = !MClient.xray;
+                      button.setMessage(Text.literal("Xray: " + (MClient.xray ? "AÇIK" : "KAPALI")));
+                      if (MClient.minecraft.world != null) {
+                          MClient.minecraft.worldRenderer.reload(); // Xray'i anında uygula
+                      }
+                  }).dimensions(centerX, startY + 50, 100, 20).build());
+                  
+                  this.addDrawableChild(ButtonWidget.builder(Text.literal("Kapat"), button -> this.close()).dimensions(centerX, startY + 80, 100, 20).build());
+              }
+          }
+          EOF
+          
           cat > src/main/java/dev/mclient/MClient.java <<'EOF'
           package dev.mclient;
 
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
           import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.LivingEntity;
           import net.minecraft.entity.effect.StatusEffectInstance;
           import net.minecraft.entity.effect.StatusEffects;
           import net.minecraft.text.Text;
+          import net.minecraft.util.Hand;
           import net.minecraft.util.math.Vec3d;
+          import org.lwjgl.glfw.GLFW;
 
           public class MClient implements ClientModInitializer {
-              static boolean fly, bright, sprint, wasBright;
+              public static boolean fly, bright, sprint, killaura, xray, wasBright;
+              public static MinecraftClient minecraft = MinecraftClient.getInstance();
+              private static KeyBinding menuKey;
 
               @Override
               public void onInitializeClient() {
+                  // Menü tuşu (Sağ Shift)
+                  menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.mclient.menu",
+                          InputUtil.Type.KEYSYM,
+                          GLFW.GLFW_KEY_RIGHT_SHIFT,
+                          "category.mclient"
+                  ));
+
                   ClientSendMessageEvents.ALLOW_CHAT.register(msg -> {
                       if (!msg.startsWith(".")) return true;
                       switch (msg.substring(1).trim().toLowerCase()) {
                           case "fly" -> { fly = !fly; say("Fly: " + (fly ? "ACIK" : "KAPALI")); }
                           case "bright" -> { bright = !bright; say("Bright: " + (bright ? "ACIK" : "KAPALI")); }
                           case "sprint" -> { sprint = !sprint; say("Sprint: " + (sprint ? "ACIK" : "KAPALI")); }
-                          default -> say("Komutlar: .fly .bright .sprint");
+                          case "killaura" -> { killaura = !killaura; say("KillAura: " + (killaura ? "ACIK" : "KAPALI")); }
+                          case "xray" -> { xray = !xray; say("Xray: " + (xray ? "ACIK" : "KAPALI")); minecraft.worldRenderer.reload(); }
+                          default -> say("Komutlar: .fly .bright .sprint .killaura .xray");
                       }
                       return false;
                   });
@@ -109,13 +219,19 @@ jobs:
               }
 
               static void say(String s) {
-                  MinecraftClient mc = MinecraftClient.getInstance();
-                  mc.inGameHud.getChatHud().addMessage(Text.literal("[MClient] " + s));
+                  if (minecraft.inGameHud != null) {
+                      minecraft.inGameHud.getChatHud().addMessage(Text.literal("[MClient] " + s));
+                  }
               }
 
               static void tick(MinecraftClient mc) {
+                  // Menü tuşu kontrolü
+                  while (menuKey.wasPressed()) {
+                      mc.setScreen(new MenuScreen());
+                  }
+
                   ClientPlayerEntity p = mc.player;
-                  if (p == null) return;
+                  if (p == null || mc.world == null) return;
 
                   if (fly) {
                       Vec3d v = p.getVelocity();
@@ -139,6 +255,17 @@ jobs:
 
                   if (sprint && mc.options.forwardKey.isPressed() && !p.horizontalCollision && !p.isSneaking()) {
                       p.setSprinting(true);
+                  }
+
+                  // KillAura Mantığı
+                  if (killaura) {
+                      for (net.minecraft.entity.Entity entity : mc.world.getEntities()) {
+                          if (entity instanceof LivingEntity && entity != p && p.distanceTo(entity) < 3.5) {
+                              mc.interactionManager.attackEntity(p, entity);
+                              p.swingHand(Hand.MAIN_HAND);
+                              break; // Aynı anda tek hedefe vur
+                          }
+                      }
                   }
               }
           }
