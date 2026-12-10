@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mclient",
+  "version": "${version}",
+  "name": "MClient",
+  "description": "Gelismis Meteor Tarzi Client",
+  "license": "CC0-1.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.mclient.MClient"]
+  },
+  "mixins": [
+    "mclient.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
