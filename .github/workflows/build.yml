@@ -193,6 +193,7 @@ jobs:
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.network.ClientPlayerEntity;
           import net.minecraft.entity.Entity;
+          import net.minecraft.entity.ItemEntity;
           import net.minecraft.entity.LivingEntity;
           import net.minecraft.entity.decoration.ArmorStandEntity;
           import net.minecraft.entity.effect.StatusEffectInstance;
@@ -286,7 +287,7 @@ jobs:
               }
 
               public static class Xray extends Hack {
-                  // CACHE kaldırıldı. Yerine oyun açılırken doldurulacak güvenli bir Set eklendi.
+                  public final Setting autoBright = add(Setting.bool("Oto Fullbright", true));
                   public static final Set<Block> ORES = new HashSet<>();
 
                   Xray() { super("Xray", "Render"); }
@@ -316,22 +317,45 @@ jobs:
                   }
 
                   @Override
-                  public void onEnable() { reload(); }
+                  public void onEnable() {
+                      reload();
+                      if (autoBright.on) {
+                          Modules.BRIGHT.enabled = true;
+                          Modules.BRIGHT.onEnable();
+                      }
+                  }
 
                   @Override
-                  public void onDisable() { reload(); }
+                  public void onDisable() {
+                      reload();
+                      if (autoBright.on) {
+                          Modules.BRIGHT.enabled = false;
+                          Modules.BRIGHT.onDisable();
+                      }
+                  }
               }
 
               public static class Esp extends Hack {
-                  public final Setting playersOnly = add(Setting.bool("Sadece oyuncu", true));
+                  public final Setting showPlayers = add(Setting.bool("Oyuncular", true));
+                  public final Setting showMobs = add(Setting.bool("Yaratiklar", true));
+                  public final Setting showItems = add(Setting.bool("Esyalar", true));
 
                   Esp() { super("ESP", "Render"); }
 
                   @Override
                   public void tick(MinecraftClient mc, ClientPlayerEntity p) {
                       for (Entity e : mc.world.getEntities()) {
-                          if (!(e instanceof LivingEntity) || e == p || e instanceof ArmorStandEntity) continue;
-                          boolean show = !playersOnly.on || e instanceof PlayerEntity;
+                          if (e == p) continue;
+                          boolean show = false;
+                          
+                          if (e instanceof PlayerEntity && showPlayers.on) {
+                              show = true;
+                          } else if (e instanceof LivingEntity && !(e instanceof PlayerEntity) && !(e instanceof ArmorStandEntity) && showMobs.on) {
+                              show = true; // Moblar, Enderman, Hayvanlar
+                          } else if (e instanceof ItemEntity && showItems.on) {
+                              show = true; // Yerdeki eşyalar
+                          }
+                          
                           e.setGlowing(show);
                       }
                   }
@@ -341,7 +365,7 @@ jobs:
                       MinecraftClient mc = MinecraftClient.getInstance();
                       if (mc.world == null) return;
                       for (Entity e : mc.world.getEntities()) {
-                          if (e instanceof LivingEntity && e != mc.player) e.setGlowing(false);
+                          if (e != mc.player) e.setGlowing(false);
                       }
                   }
               }
@@ -608,7 +632,6 @@ jobs:
 
               @Override
               public void onInitializeClient() {
-                  // Xray listesini oyun açılırken 1 kez doldur
                   Modules.Xray.init();
 
                   guiKey = KeyBindingHelper.registerKeyBinding(
