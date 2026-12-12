@@ -13,7 +13,6 @@ jobs:
         run: |
           rm -rf src build.gradle gradle.properties settings.gradle
           mkdir -p src/main/java/dev/mclient/mixin src/main/resources/assets/mclient/lang
-          
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -24,7 +23,6 @@ jobs:
           }
           rootProject.name = 'mclient'
           EOF
-          
           cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx2G
           minecraft_version=1.21.4
@@ -33,7 +31,6 @@ jobs:
           fabric_version=0.119.2+1.21.4
           mod_version=1.0.0
           EOF
-          
           cat > build.gradle <<'EOF'
           plugins {
               id 'fabric-loom' version '1.9-SNAPSHOT'
@@ -60,7 +57,6 @@ jobs:
               targetCompatibility = JavaVersion.VERSION_21
           }
           EOF
-          
           cat > src/main/resources/fabric.mod.json <<'EOF'
           {
             "schemaVersion": 1,
@@ -82,25 +78,22 @@ jobs:
             }
           }
           EOF
-          
           cat > src/main/resources/mclient.mixins.json <<'EOF'
           {
             "required": true,
             "minVersion": "0.8",
             "package": "dev.mclient.mixin",
             "compatibilityLevel": "JAVA_21",
-            "client": ["XrayMixin"],
+            "client": ["XrayMixin", "OcclusionMixin"],
             "injectors": { "defaultRequire": 1 }
           }
           EOF
-          
           cat > src/main/resources/assets/mclient/lang/en_us.json <<'EOF'
           {
             "key.mclient.gui": "MClient menu",
             "category.mclient": "MClient"
           }
           EOF
-          
           cat > src/main/java/dev/mclient/Setting.java <<'EOF'
           package dev.mclient;
 
@@ -109,6 +102,7 @@ jobs:
               public final boolean isBool;
               public double value, min, max, step;
               public boolean on;
+              public Runnable onChange;
 
               private Setting(String name, boolean isBool) {
                   this.name = name;
@@ -130,14 +124,24 @@ jobs:
                   return s;
               }
 
+              public Setting onChange(Runnable r) {
+                  this.onChange = r;
+                  return this;
+              }
+
+              public void changed() {
+                  if (onChange != null) onChange.run();
+              }
+
               public void adjust(int dir) {
                   if (isBool) {
                       on = !on;
-                      return;
+                  } else {
+                      value += step * dir;
+                      value = Math.max(min, Math.min(max, value));
+                      value = Math.round(value * 100.0) / 100.0;
                   }
-                  value += step * dir;
-                  value = Math.max(min, Math.min(max, value));
-                  value = Math.round(value * 100.0) / 100.0;
+                  changed();
               }
 
               public String valueText() {
@@ -146,7 +150,6 @@ jobs:
               }
           }
           EOF
-          
           cat > src/main/java/dev/mclient/Hack.java <<'EOF'
           package dev.mclient;
 
@@ -160,7 +163,6 @@ jobs:
               public final String name;
               public final String category;
               public boolean enabled;
-              public boolean expanded;
               public final List<Setting> settings = new ArrayList<>();
 
               protected Hack(String name, String category) {
@@ -181,17 +183,20 @@ jobs:
               }
 
               public void onEnable() {}
+
               public void onDisable() {}
+
               public void tick(MinecraftClient mc, ClientPlayerEntity p) {}
           }
           EOF
-          
           cat > src/main/java/dev/mclient/Modules.java <<'EOF'
           package dev.mclient;
 
           import net.minecraft.block.Block;
           import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
           import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.render.Camera;
           import net.minecraft.entity.Entity;
           import net.minecraft.entity.ItemEntity;
           import net.minecraft.entity.LivingEntity;
@@ -201,10 +206,15 @@ jobs:
           import net.minecraft.entity.player.PlayerEntity;
           import net.minecraft.registry.Registries;
           import net.minecraft.util.Hand;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Vec3d;
 
           import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashMap;
           import java.util.HashSet;
           import java.util.List;
+          import java.util.Map;
           import java.util.Set;
 
           public class Modules {
@@ -229,11 +239,15 @@ jobs:
                   return null;
               }
 
+              // ---------------- Fly ----------------
               public static class Fly extends Hack {
                   public final Setting speed = add(Setting.num("Yatay hiz", 1.0, 0.1, 5.0, 0.1));
                   public final Setting vSpeed = add(Setting.num("Dikey hiz", 1.0, 0.1, 5.0, 0.1));
+                  public final Setting antiKick = add(Setting.bool("Anti-kick", true));
 
-                  Fly() { super("Fly", "Movement"); }
+                  Fly() {
+                      super("Fly", "Movement");
+                  }
 
                   @Override
                   public void tick(MinecraftClient mc, ClientPlayerEntity p) {
@@ -252,19 +266,24 @@ jobs:
                       double y = 0;
                       if (mc.options.jumpKey.isPressed()) y = vSpeed.value;
                       else if (mc.options.sneakKey.isPressed()) y = -vSpeed.value;
-                      else if (p.age % 40 == 0) y = -0.04;
+                      else if (antiKick.on && p.age % 40 == 0) y = -0.04;
                       p.setVelocity(x, y, z);
                   }
               }
 
+              // ---------------- Fullbright ----------------
               public static class Bright extends Hack {
-                  Bright() { super("Fullbright", "Render"); }
+                  public final Setting showIcon = add(Setting.bool("Efekt ikonu", false));
+
+                  Bright() {
+                      super("Fullbright", "Render");
+                  }
 
                   @Override
                   public void tick(MinecraftClient mc, ClientPlayerEntity p) {
                       StatusEffectInstance cur = p.getStatusEffect(StatusEffects.NIGHT_VISION);
                       if (cur == null || cur.getDuration() < 300) {
-                          p.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 600, 0, false, false, false));
+                          p.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 600, 0, false, false, showIcon.on));
                       }
                   }
 
@@ -275,40 +294,98 @@ jobs:
                   }
               }
 
+              // ---------------- Sprint ----------------
               public static class Sprint extends Hack {
-                  Sprint() { super("Sprint", "Movement"); }
+                  public final Setting omni = add(Setting.bool("Her yone", false));
+
+                  Sprint() {
+                      super("Sprint", "Movement");
+                  }
 
                   @Override
                   public void tick(MinecraftClient mc, ClientPlayerEntity p) {
-                      if (mc.options.forwardKey.isPressed() && !p.horizontalCollision && !p.isSneaking()) {
+                      boolean moving = mc.options.forwardKey.isPressed();
+                      if (omni.on) {
+                          moving = moving || mc.options.backKey.isPressed()
+                                  || mc.options.leftKey.isPressed() || mc.options.rightKey.isPressed();
+                      }
+                      if (moving && !p.horizontalCollision && !p.isSneaking()) {
                           p.setSprinting(true);
                       }
                   }
               }
 
+              // ---------------- Xray ----------------
               public static class Xray extends Hack {
+                  private static final String[] CATS = {
+                          "Komur", "Demir", "Bakir", "Altin", "Redstone", "Lapis", "Elmas",
+                          "Zumrut", "Quartz", "Ancient Debris", "Sandik/Spawner", "Portal/Obsidyen"
+                  };
+                  private static final Map<Block, String> BLOCK_CAT = new HashMap<>();
+                  public static volatile Set<Block> VISIBLE = Collections.emptySet();
+
                   public final Setting autoBright = add(Setting.bool("Oto Fullbright", true));
-                  public static final Set<Block> ORES = new HashSet<>();
 
-                  Xray() { super("Xray", "Render"); }
-
-                  public static void init() {
-                      for (Block block : Registries.BLOCK) {
-                          String id = Registries.BLOCK.getId(block).getPath();
-                          if (id.endsWith("_ore") || id.equals("ancient_debris")
-                                  || id.equals("spawner") || id.equals("chest")
-                                  || id.equals("trapped_chest") || id.equals("ender_chest")
-                                  || id.equals("obsidian") || id.equals("nether_portal")
-                                  || id.equals("end_portal_frame") || id.equals("barrel")
-                                  || id.equals("furnace") || id.equals("blast_furnace")
-                                  || id.equals("hopper")) {
-                              ORES.add(block);
-                          }
+                  Xray() {
+                      super("Xray", "Render");
+                      for (String c : CATS) {
+                          add(Setting.bool(c, true).onChange(this::onCatChanged));
                       }
                   }
 
+                  private static String classify(String id) {
+                      if (id.endsWith("coal_ore")) return "Komur";
+                      if (id.endsWith("iron_ore")) return "Demir";
+                      if (id.endsWith("copper_ore")) return "Bakir";
+                      if (id.endsWith("gold_ore")) return "Altin";
+                      if (id.endsWith("redstone_ore")) return "Redstone";
+                      if (id.endsWith("lapis_ore")) return "Lapis";
+                      if (id.endsWith("diamond_ore")) return "Elmas";
+                      if (id.endsWith("emerald_ore")) return "Zumrut";
+                      if (id.equals("nether_quartz_ore")) return "Quartz";
+                      if (id.equals("ancient_debris")) return "Ancient Debris";
+                      if (id.equals("chest") || id.equals("trapped_chest") || id.equals("ender_chest")
+                              || id.equals("barrel") || id.equals("spawner") || id.endsWith("shulker_box")) {
+                          return "Sandik/Spawner";
+                      }
+                      if (id.equals("obsidian") || id.equals("nether_portal")
+                              || id.equals("end_portal_frame") || id.equals("end_portal")) {
+                          return "Portal/Obsidyen";
+                      }
+                      return null;
+                  }
+
+                  public static void init() {
+                      for (Block b : Registries.BLOCK) {
+                          String c = classify(Registries.BLOCK.getId(b).getPath());
+                          if (c != null) BLOCK_CAT.put(b, c);
+                      }
+                      Modules.XRAY.rebuild();
+                  }
+
+                  private Setting byName(String n) {
+                      for (Setting s : settings) {
+                          if (s.name.equals(n)) return s;
+                      }
+                      return null;
+                  }
+
+                  public void rebuild() {
+                      Set<Block> s = new HashSet<>();
+                      for (Map.Entry<Block, String> e : BLOCK_CAT.entrySet()) {
+                          Setting st = byName(e.getValue());
+                          if (st == null || st.on) s.add(e.getKey());
+                      }
+                      VISIBLE = s;
+                  }
+
+                  private void onCatChanged() {
+                      rebuild();
+                      if (enabled) reload();
+                  }
+
                   public static boolean isOre(Block b) {
-                      return ORES.contains(b);
+                      return VISIBLE.contains(b);
                   }
 
                   private void reload() {
@@ -318,8 +395,9 @@ jobs:
 
                   @Override
                   public void onEnable() {
+                      rebuild();
                       reload();
-                      if (autoBright.on) {
+                      if (autoBright.on && !Modules.BRIGHT.enabled) {
                           Modules.BRIGHT.enabled = true;
                           Modules.BRIGHT.onEnable();
                       }
@@ -328,71 +406,146 @@ jobs:
                   @Override
                   public void onDisable() {
                       reload();
-                      if (autoBright.on) {
+                      if (autoBright.on && Modules.BRIGHT.enabled) {
                           Modules.BRIGHT.enabled = false;
                           Modules.BRIGHT.onDisable();
                       }
                   }
               }
 
+              // ---------------- ESP (ekrana kutu cizer) ----------------
               public static class Esp extends Hack {
-                  public final Setting showPlayers = add(Setting.bool("Oyuncular", true));
-                  public final Setting showMobs = add(Setting.bool("Yaratiklar", true));
-                  public final Setting showItems = add(Setting.bool("Esyalar", true));
+                  public final Setting players = add(Setting.bool("Oyuncular", true));
+                  public final Setting mobs = add(Setting.bool("Yaratiklar", true));
+                  public final Setting items = add(Setting.bool("Esyalar", true));
+                  public final Setting info = add(Setting.bool("Isim ve mesafe", true));
+                  public final Setting range = add(Setting.num("Menzil", 128, 16, 256, 8));
 
-                  Esp() { super("ESP", "Render"); }
-
-                  @Override
-                  public void tick(MinecraftClient mc, ClientPlayerEntity p) {
-                      for (Entity e : mc.world.getEntities()) {
-                          if (e == p) continue;
-                          boolean show = false;
-                          
-                          if (e instanceof PlayerEntity && showPlayers.on) {
-                              show = true;
-                          } else if (e instanceof LivingEntity && !(e instanceof PlayerEntity) && !(e instanceof ArmorStandEntity) && showMobs.on) {
-                              show = true; // Moblar, Enderman, Hayvanlar
-                          } else if (e instanceof ItemEntity && showItems.on) {
-                              show = true; // Yerdeki eşyalar
-                          }
-                          
-                          e.setGlowing(show);
-                      }
+                  Esp() {
+                      super("ESP", "Render");
                   }
 
-                  @Override
-                  public void onDisable() {
+                  public void render(DrawContext ctx, float delta) {
                       MinecraftClient mc = MinecraftClient.getInstance();
-                      if (mc.world == null) return;
+                      if (!enabled || mc.world == null || mc.player == null || mc.options.hudHidden) return;
+
+                      Camera cam = mc.gameRenderer.getCamera();
+                      Vec3d cp = cam.getPos();
+                      double yaw = Math.toRadians(cam.getYaw());
+                      double pitch = Math.toRadians(cam.getPitch());
+                      double fx = -Math.sin(yaw) * Math.cos(pitch);
+                      double fy = -Math.sin(pitch);
+                      double fz = Math.cos(yaw) * Math.cos(pitch);
+                      double rx = -Math.cos(yaw), ry = 0, rz = -Math.sin(yaw);
+                      double ux = ry * fz - rz * fy;
+                      double uy = rz * fx - rx * fz;
+                      double uz = rx * fy - ry * fx;
+                      double tanHalf = Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2.0);
+                      int sw = mc.getWindow().getScaledWidth();
+                      int sh = mc.getWindow().getScaledHeight();
+                      double aspect = (double) sw / sh;
+
                       for (Entity e : mc.world.getEntities()) {
-                          if (e != mc.player) e.setGlowing(false);
+                          if (e == mc.player) continue;
+                          boolean ok;
+                          int color;
+                          if (e instanceof PlayerEntity) {
+                              ok = players.on;
+                              color = 0xFFFF4444;
+                          } else if (e instanceof ItemEntity) {
+                              ok = items.on;
+                              color = 0xFF44DDFF;
+                          } else if (e instanceof LivingEntity && !(e instanceof ArmorStandEntity)) {
+                              ok = mobs.on;
+                              color = 0xFFFFCC33;
+                          } else {
+                              continue;
+                          }
+                          if (!ok) continue;
+                          double dist = mc.player.distanceTo(e);
+                          if (dist > range.value) continue;
+
+                          Vec3d off = e.getLerpedPos(delta).subtract(e.getPos());
+                          Box bb = e.getBoundingBox().offset(off);
+
+                          double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+                          boolean visible = true;
+                          for (int i = 0; i < 8; i++) {
+                              double px = (i & 1) == 0 ? bb.minX : bb.maxX;
+                              double py = (i & 2) == 0 ? bb.minY : bb.maxY;
+                              double pz = (i & 4) == 0 ? bb.minZ : bb.maxZ;
+                              double dx = px - cp.x, dy = py - cp.y, dz = pz - cp.z;
+                              double zc = dx * fx + dy * fy + dz * fz;
+                              if (zc < 0.1) {
+                                  visible = false;
+                                  break;
+                              }
+                              double xc = dx * rx + dy * ry + dz * rz;
+                              double yc = dx * ux + dy * uy + dz * uz;
+                              double sx = (xc / (zc * tanHalf * aspect) * 0.5 + 0.5) * sw;
+                              double sy = (0.5 - yc / (zc * tanHalf) * 0.5) * sh;
+                              minX = Math.min(minX, sx);
+                              maxX = Math.max(maxX, sx);
+                              minY = Math.min(minY, sy);
+                              maxY = Math.max(maxY, sy);
+                          }
+                          if (!visible) continue;
+                          if (maxX < 0 || minX > sw || maxY < 0 || minY > sh) continue;
+
+                          int x1 = (int) Math.max(-2000, minX);
+                          int y1 = (int) Math.max(-2000, minY);
+                          int x2 = (int) Math.min(2000, maxX);
+                          int y2 = (int) Math.min(2000, maxY);
+                          if (x2 < x1 + 2) x2 = x1 + 2;
+                          if (y2 < y1 + 2) y2 = y1 + 2;
+
+                          ctx.fill(x1, y1, x2, y1 + 1, color);
+                          ctx.fill(x1, y2 - 1, x2, y2, color);
+                          ctx.fill(x1, y1, x1 + 1, y2, color);
+                          ctx.fill(x2 - 1, y1, x2, y2, color);
+
+                          if (info.on) {
+                              String name = e instanceof ItemEntity
+                                      ? ((ItemEntity) e).getStack().getName().getString()
+                                      : e.getName().getString();
+                              name = name + " " + (int) dist + "m";
+                              ctx.drawTextWithShadow(mc.textRenderer, name, x1, Math.max(0, y1 - 10), color);
+                          }
                       }
                   }
               }
 
+              // ---------------- KillAura ----------------
               public static class KillAura extends Hack {
                   public final Setting range = add(Setting.num("Menzil", 4.2, 1.0, 6.0, 0.1));
                   public final Setting cps = add(Setting.num("CPS", 10, 1, 20, 1));
                   public final Setting useCooldown = add(Setting.bool("Vanilla cooldown", true));
+                  public final Setting players = add(Setting.bool("Oyuncular", true));
+                  public final Setting mobs = add(Setting.bool("Yaratiklar", false));
+                  public final Setting lowestHp = add(Setting.bool("En dusuk can", false));
                   private int timer;
-                  public final Setting playersOnly = add(Setting.bool("Sadece oyuncu", true));
 
-                  KillAura() { super("KillAura", "Combat"); }
+                  KillAura() {
+                      super("KillAura", "Combat");
+                  }
 
                   @Override
                   public void tick(MinecraftClient mc, ClientPlayerEntity p) {
                       if (mc.interactionManager == null) return;
                       if (timer > 0) timer--;
                       LivingEntity best = null;
-                      double bestDist = 1e9;
+                      double bestScore = 1e9;
                       for (Entity e : mc.world.getEntities()) {
                           if (!(e instanceof LivingEntity) || e == p || e instanceof ArmorStandEntity) continue;
                           LivingEntity le = (LivingEntity) e;
                           if (!le.isAlive() || le.isSpectator()) continue;
-                          if (playersOnly.on && !(e instanceof PlayerEntity)) continue;
+                          boolean isPlayer = e instanceof PlayerEntity;
+                          if (isPlayer ? !players.on : !mobs.on) continue;
                           double d = p.distanceTo(e);
-                          if (d <= range.value && d < bestDist) {
-                              bestDist = d;
+                          if (d > range.value) continue;
+                          double score = lowestHp.on ? le.getHealth() : d;
+                          if (score < bestScore) {
+                              bestScore = score;
                               best = le;
                           }
                       }
@@ -408,7 +561,6 @@ jobs:
               }
           }
           EOF
-          
           cat > src/main/java/dev/mclient/ModMenu.java <<'EOF'
           package dev.mclient;
 
@@ -421,6 +573,7 @@ jobs:
 
           public class ModMenu extends Screen {
               private static final int PW = 130;
+              private static final int PPW = 160;
               private static final int HH = 20;
               private static final int RH = 18;
               private static final int GREEN = 0xFF55FF55;
@@ -430,18 +583,24 @@ jobs:
 
               private static class Panel {
                   final String name;
+                  final Hack hack; // null ise kategori paneli, doluysa ayar penceresi
                   int x, y;
                   boolean open = true;
 
-                  Panel(String name, int x, int y) {
+                  Panel(String name, int x, int y, Hack hack) {
                       this.name = name;
                       this.x = x;
                       this.y = y;
+                      this.hack = hack;
+                  }
+
+                  int width() {
+                      return hack == null ? PW : PPW;
                   }
               }
 
               private static class Row {
-                  final int type; 
+                  final int type; // 0 baslik, 1 modul, 2 ayar
                   final int x, y, w, h;
                   final Panel panel;
                   final Hack hack;
@@ -471,12 +630,38 @@ jobs:
 
               public ModMenu() {
                   super(Text.literal("MClient"));
+                  PANELS.removeIf(p -> p.hack != null);
                   if (PANELS.isEmpty()) {
                       String[] names = {"Combat", "Movement", "Render"};
                       for (int i = 0; i < names.length; i++) {
-                          PANELS.add(new Panel(names[i], 8 + i * (PW + 8), 24));
+                          PANELS.add(new Panel(names[i], 8 + i * (PW + 8), 24, null));
                       }
                   }
+              }
+
+              private boolean popupOpen(Hack h) {
+                  for (Panel p : PANELS) {
+                      if (p.hack == h) return true;
+                  }
+                  return false;
+              }
+
+              private void togglePopup(Hack h, Panel from, int rowY) {
+                  for (Panel p : PANELS) {
+                      if (p.hack == h) {
+                          PANELS.remove(p);
+                          return;
+                      }
+                  }
+                  if (h.settings.isEmpty()) {
+                      MClient.say(h.name + " icin ayar yok");
+                      return;
+                  }
+                  int totalH = HH + h.settings.size() * RH;
+                  int x = from.x + from.width() + 6;
+                  if (x + PPW > width) x = Math.max(0, from.x - PPW - 6);
+                  int y = Math.max(4, Math.min(rowY, height - totalH - 4));
+                  PANELS.add(new Panel(h.name, x, y, h));
               }
 
               @Override
@@ -485,51 +670,48 @@ jobs:
                   rows.clear();
 
                   for (Panel p : PANELS) {
+                      int w = p.width();
                       int x = p.x;
                       int y = p.y;
 
-                      rows.add(new Row(0, x, y, PW, HH, p, null, null));
-                      ctx.fill(x, y, x + PW, y + HH, 0xEE15151F);
-                      ctx.fill(x, y + HH - 1, x + PW, y + HH, 0xFF3B82F6);
-                      ctx.drawTextWithShadow(textRenderer, p.name, x + 6, y + (HH - 8) / 2, WHITE);
-                      String sym = p.open ? "-" : "+";
-                      ctx.drawTextWithShadow(textRenderer, sym, x + PW - 12, y + (HH - 8) / 2, GRAY);
+                      rows.add(new Row(0, x, y, w, HH, p, null, null));
+                      ctx.fill(x, y, x + w, y + HH, 0xEE15151F);
+                      ctx.fill(x, y + HH - 1, x + w, y + HH, 0xFF3B82F6);
+                      String title = p.hack == null ? p.name : p.hack.name + " ayarlar";
+                      ctx.drawTextWithShadow(textRenderer, title, x + 6, y + (HH - 8) / 2, WHITE);
+                      String sym = p.hack != null ? "x" : (p.open ? "-" : "+");
+                      ctx.drawTextWithShadow(textRenderer, sym, x + w - 12, y + (HH - 8) / 2, GRAY);
                       y += HH;
 
-                      if (!p.open) continue;
-
-                      for (Hack h : Modules.ALL) {
-                          if (!h.category.equals(p.name)) continue;
-
-                          rows.add(new Row(1, x, y, PW, RH, p, h, null));
-                          ctx.fill(x, y, x + PW, y + RH, h.enabled ? 0xDD1B5E20 : 0xDD262626);
-                          ctx.drawTextWithShadow(textRenderer, h.name, x + 6, y + (RH - 8) / 2, h.enabled ? GREEN : PINK);
-                          if (!h.settings.isEmpty()) {
-                              ctx.drawTextWithShadow(textRenderer, h.expanded ? "v" : ">", x + PW - 12, y + (RH - 8) / 2, GRAY);
-                          }
-                          y += RH;
-
-                          if (h.expanded) {
-                              for (Setting s : h.settings) {
-                                  rows.add(new Row(2, x, y, PW, RH, p, h, s));
-                                  ctx.fill(x, y, x + PW, y + RH, 0xDD111118);
-                                  if (s.isBool) {
-                                      if (s.on) ctx.fill(x, y, x + PW, y + RH, 0xAA166534);
-                                  } else {
-                                      double frac = (s.value - s.min) / (s.max - s.min);
-                                      frac = Math.max(0, Math.min(1, frac));
-                                      ctx.fill(x, y, x + (int) (PW * frac), y + RH, 0xAA2563EB);
-                                  }
-                                  String label = s.name + ": " + s.valueText();
-                                  ctx.drawTextWithShadow(textRenderer, label, x + 8, y + (RH - 8) / 2, WHITE);
-                                  y += RH;
+                      if (p.hack != null) {
+                          for (Setting s : p.hack.settings) {
+                              rows.add(new Row(2, x, y, w, RH, p, p.hack, s));
+                              ctx.fill(x, y, x + w, y + RH, 0xDD111118);
+                              if (s.isBool) {
+                                  if (s.on) ctx.fill(x, y, x + w, y + RH, 0xAA166534);
+                              } else {
+                                  double frac = (s.value - s.min) / (s.max - s.min);
+                                  frac = Math.max(0, Math.min(1, frac));
+                                  ctx.fill(x, y, x + (int) (w * frac), y + RH, 0xAA2563EB);
                               }
+                              String label = s.name + ": " + s.valueText();
+                              ctx.drawTextWithShadow(textRenderer, label, x + 8, y + (RH - 8) / 2, WHITE);
+                              y += RH;
+                          }
+                      } else if (p.open) {
+                          for (Hack h : Modules.ALL) {
+                              if (!h.category.equals(p.name)) continue;
+                              rows.add(new Row(1, x, y, w, RH, p, h, null));
+                              ctx.fill(x, y, x + w, y + RH, h.enabled ? 0xDD1B5E20 : 0xDD262626);
+                              ctx.drawTextWithShadow(textRenderer, h.name, x + 6, y + (RH - 8) / 2, h.enabled ? GREEN : PINK);
+                              ctx.drawTextWithShadow(textRenderer, ">", x + w - 12, y + (RH - 8) / 2, popupOpen(h) ? GREEN : GRAY);
+                              y += RH;
                           }
                       }
                   }
 
                   ctx.drawCenteredTextWithShadow(textRenderer,
-                          "Basligi surukle: tasi | Modul'e dokun: ac/kapa | > : ayarlar | Cubugu surukle: deger",
+                          "Dokun: ac/kapa | Sag tik ya da > : ayar penceresi | Baslik: surukle | Cubuk: surukle",
                           width / 2, height - 12, GRAY);
               }
 
@@ -540,6 +722,7 @@ jobs:
                   if (s.step > 0) v = Math.round(v / s.step) * s.step;
                   v = Math.max(s.min, Math.min(s.max, v));
                   s.value = Math.round(v * 100.0) / 100.0;
+                  s.changed();
               }
 
               @Override
@@ -552,17 +735,27 @@ jobs:
                       PANELS.add(r.panel);
 
                       if (r.type == 0) {
-                          if (button == 1 || mx > r.x + r.w - 18) {
-                              r.panel.open = !r.panel.open;
-                          } else if (button == 0) {
-                              dragPanel = r.panel;
-                              dragOffX = (int) mx - r.panel.x;
-                              dragOffY = (int) my - r.panel.y;
+                          if (r.panel.hack != null) {
+                              if (button == 1 || mx > r.x + r.w - 18) {
+                                  PANELS.remove(r.panel);
+                              } else if (button == 0) {
+                                  dragPanel = r.panel;
+                                  dragOffX = (int) mx - r.panel.x;
+                                  dragOffY = (int) my - r.panel.y;
+                              }
+                          } else {
+                              if (button == 1 || mx > r.x + r.w - 18) {
+                                  r.panel.open = !r.panel.open;
+                              } else if (button == 0) {
+                                  dragPanel = r.panel;
+                                  dragOffX = (int) mx - r.panel.x;
+                                  dragOffY = (int) my - r.panel.y;
+                              }
                           }
                       } else if (r.type == 1) {
                           boolean arrow = mx > r.x + r.w - 18 || button == 1;
                           if (arrow) {
-                              if (!r.hack.settings.isEmpty()) r.hack.expanded = !r.hack.expanded;
+                              togglePopup(r.hack, r.panel, r.y);
                           } else if (button == 0) {
                               r.hack.toggle();
                           }
@@ -582,7 +775,7 @@ jobs:
               @Override
               public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
                   if (dragPanel != null) {
-                      dragPanel.x = Math.max(0, Math.min(width - PW, (int) mx - dragOffX));
+                      dragPanel.x = Math.max(0, Math.min(width - dragPanel.width(), (int) mx - dragOffX));
                       dragPanel.y = Math.max(0, Math.min(height - HH, (int) my - dragOffY));
                       return true;
                   }
@@ -610,10 +803,11 @@ jobs:
               }
 
               @Override
-              public boolean shouldPause() { return false; }
+              public boolean shouldPause() {
+                  return false;
+              }
           }
           EOF
-          
           cat > src/main/java/dev/mclient/MClient.java <<'EOF'
           package dev.mclient;
 
@@ -621,6 +815,7 @@ jobs:
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
           import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
@@ -656,6 +851,8 @@ jobs:
                   });
 
                   ClientTickEvents.END_CLIENT_TICK.register(MClient::tick);
+                  HudRenderCallback.EVENT.register((ctx, tickCounter) ->
+                          Modules.ESP.render(ctx, tickCounter.getTickDelta(true)));
               }
 
               public static void say(String s) {
@@ -681,7 +878,6 @@ jobs:
               }
           }
           EOF
-          
           cat > src/main/java/dev/mclient/mixin/XrayMixin.java <<'EOF'
           package dev.mclient.mixin;
 
@@ -702,6 +898,26 @@ jobs:
                       if (state.isAir()) return;
                       cir.setReturnValue(Modules.Xray.isOre(state.getBlock()));
                   }
+              }
+          }
+          EOF
+          cat > src/main/java/dev/mclient/mixin/OcclusionMixin.java <<'EOF'
+          package dev.mclient.mixin;
+
+          import dev.mclient.Modules;
+          import net.minecraft.client.render.chunk.ChunkOcclusionDataBuilder;
+          import net.minecraft.util.math.BlockPos;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          // Xray acikken yerin altindaki bolumler "gorunmuyor" diye cizilmemesin
+          @Mixin(ChunkOcclusionDataBuilder.class)
+          public class OcclusionMixin {
+              @Inject(method = "markClosed", at = @At("HEAD"), cancellable = true, require = 0)
+              private void mclient$noCull(BlockPos pos, CallbackInfo ci) {
+                  if (Modules.XRAY.enabled) ci.cancel();
               }
           }
           EOF
